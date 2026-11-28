@@ -1,16 +1,16 @@
-# Demo page. Paste a herb compound SMILES, pick a drug, see the tier.
-#
-# Everything here calls the same functions the notebooks do, so the app cannot
-# drift away from the pipeline: the tier shown is the tier combine.py assigns.
-#
-# The app needs the artefacts notebooks 02, 03 and 05 produce. If they are
-# missing it says exactly which notebook to run rather than failing with a
-# traceback or, worse, falling back to a made up number.
+"""Streamlit demo: screen one (herb compound, drug) pair interactively.
+
+Calls the same functions in src/ that the notebooks call, so the tier shown
+here is the tier combine.py assigns and cannot drift from the pipeline.
+
+Requires the artefacts produced by notebooks 02, 03 and 05. If any are
+missing the page names the notebook that produces them instead of raising or
+substituting a placeholder value.
+"""
 
 import os
 import sys
 
-import numpy as np
 import pandas as pd
 import streamlit as st
 
@@ -35,63 +35,73 @@ st.caption(
 
 @st.cache_resource(show_spinner="Loading models...")
 def load_pipeline():
-    # Loaded once per session and cached. Without the cache every click would
-    # reload a 500 tree forest and the full training fingerprint matrix.
+    """Load models, domain and drug panel once per session.
+
+    Returns ``(bundle, missing)``; ``missing`` lists (file, producing notebook)
+    pairs and is non-empty only when the bundle is None. Cached because each
+    interaction would otherwise reload a 500-tree forest and the full training
+    fingerprint matrix.
+    """
     import joblib
 
     import applicability
     import combine
 
-    missing = []
     paths = {
         "model_a": os.path.join(PROCESSED_DIR, "model_a.joblib"),
         "model_b": os.path.join(PROCESSED_DIR, "model_b.joblib"),
         "domain": os.path.join(PROCESSED_DIR, "domain_a.npz"),
         "panel": os.path.join(PROCESSED_DIR, "screen_drugs.csv"),
     }
-    needed_by = {
-        "model_a": "notebook 02", "domain": "notebook 02",
+    produced_by = {
+        "model_a": "notebook 02",
+        "domain": "notebook 02",
         "model_b": "notebook 03",
         "panel": "notebook 05",
     }
-    for key, path in paths.items():
-        if not os.path.exists(path):
-            missing.append((os.path.basename(path), needed_by[key]))
+    missing = [
+        (os.path.basename(path), produced_by[key])
+        for key, path in paths.items() if not os.path.exists(path)
+    ]
     if missing:
         return None, missing
+
+    panel = pd.read_csv(paths["panel"])
+    substrate_lookup, qt_lookup = combine.lookups_from_panel(panel)
 
     bundle = {
         "model_a": joblib.load(paths["model_a"]),
         "model_b": joblib.load(paths["model_b"]),
         "domain": applicability.load_domain(paths["domain"]),
-    }
-    # One panel file carries the drug names, their structures and both
-    # conditions, so there is nothing here that can fall out of step.
-    panel = pd.read_csv(paths["panel"])
-    bundle["substrate_lookup"], bundle["qt_lookup"] = combine.lookups_from_panel(panel)
-    bundle["drug_names"] = sorted(set(panel["name"].astype(str)))
-    bundle["drug_smiles"] = {
-        str(name): str(smiles)
-        for name, smiles in zip(panel["name"], panel["smiles"])
-        if isinstance(smiles, str) and smiles and smiles != "nan"
+        "substrate_lookup": substrate_lookup,
+        "qt_lookup": qt_lookup,
+        "drug_names": sorted(set(panel["name"].astype(str))),
+        "drug_smiles": {
+            str(name): str(smiles)
+            for name, smiles in zip(panel["name"], panel["smiles"])
+            if isinstance(smiles, str) and smiles and smiles != "nan"
+        },
     }
     return bundle, []
 
 
 @st.cache_resource
 def load_rdkit():
-    # RDKit is imported lazily so the page can still explain itself on a
-    # machine where the install is broken, instead of dying at import time.
+    """Import RDKit and the modules that need it, reporting failure as a value.
+
+    Imported lazily so the page can still explain itself where the RDKit
+    install is blocked, instead of dying at import time.
+    """
     try:
         from rdkit import Chem
         import features
         import explain
         return {"Chem": Chem, "features": features, "explain": explain}, None
-    except Exception as exc:
-        return None, f"{type(exc).__name__}: {exc}"
+    except Exception as error:
+        return None, f"{type(error).__name__}: {error}"
 
 
-bundle, missing = load_pipeline()
+bundle, missing_files = load_pipeline()
 rdkit_tools, rdkit_error = load_rdkit()
 
 if rdkit_error:
@@ -105,11 +115,8 @@ if rdkit_error:
 
 if bundle is None:
     st.warning("The pipeline is not built yet. These files are missing:")
-    st.table(pd.DataFrame(missing, columns=["missing file", "produced by"]))
-    st.info(
-        "Run the notebooks in order (01 -> 02 -> 03 -> 05), then reload this page. "
-        "Notebook 05 also needs the two lookup tables downloaded into `data/raw/`."
-    )
+    st.table(pd.DataFrame(missing_files, columns=["missing file", "produced by"]))
+    st.info("Run the notebooks in order (01, 02, 03, 05), then reload this page.")
     st.stop()
 
 import applicability  # noqa: E402
@@ -126,7 +133,7 @@ st.subheader("Inputs")
 
 col_left, col_right = st.columns([3, 2])
 with col_left:
-    smiles = st.text_input(
+    smiles_input = st.text_input(
         "Herb compound SMILES",
         value="",
         placeholder="COc1cc(C=CC(=O)CC(=O)C=Cc2ccc(O)c(OC)c2)ccc1O",
@@ -136,15 +143,14 @@ with col_right:
     drug_name = st.selectbox(
         "Drug",
         options=[""] + bundle["drug_names"],
-        help="Drugs from the FDA substrate table and the CredibleMeds QT list.",
+        help="The 342 measured CYP3A4 substrates in the panel from notebook 05.",
     )
 
-run = st.button("Screen this pair", type="primary")
-
-if not run:
+if not st.button("Screen this pair", type="primary"):
     st.stop()
 
-if not smiles.strip():
+smiles = smiles_input.strip()
+if not smiles:
     st.error("Enter a SMILES string for the herb compound.")
     st.stop()
 if not drug_name:
@@ -152,47 +158,43 @@ if not drug_name:
     st.stop()
 
 
-# --------------------------------------------------------------------- screening
+# ------------------------------------------------------------------- screening
 
-fp = features.smiles_to_fp(smiles.strip())
-if fp is None:
+herb_features = features.smiles_to_fp(smiles)
+if herb_features is None:
     st.error(
         "RDKit could not parse that SMILES. Check for unbalanced brackets or "
         "ring closure digits."
     )
     st.stop()
 
-mol = Chem.MolFromSmiles(smiles.strip())
+mol = Chem.MolFromSmiles(smiles)
 
-# Two different representations of the same molecule, and they are not
-# interchangeable:
-#   fp   = fragment counts + descriptors, which is what Model A was trained on
-#   bits = plain 0/1 fingerprint, which is the only thing Tanimoto accepts
-# The domain was fitted on bits in notebook 02, so handing it fp would not even
-# line up on shape, let alone mean anything.
-bits = features.smiles_to_bits(smiles.strip())
+# The domain gate takes the binary fingerprint, the models take the count
+# matrix plus descriptors. See applicability.py: they are not interchangeable.
+herb_bits = features.smiles_to_bits(smiles)
+domain_status = applicability.check_molecule(herb_bits, bundle["domain"])
+domain_score = float(applicability.density_scores(herb_bits, bundle["domain"])[0])
 
-# The domain gate is checked BEFORE Model A runs, not after. Outside the domain
-# the tier is Unknown regardless, and a probability that the tier logic then
-# discards is exactly the number that ends up getting quoted anyway.
-domain_status = applicability.check_molecule(bits, bundle["domain"])
-domain_score = float(applicability.density_scores(bits, bundle["domain"])[0])
-
+# The gate is checked before Model A runs, not after: outside the domain the
+# tier is Unknown regardless, and a discarded probability still gets quoted.
 if domain_status == applicability.OUTSIDE:
     cond1 = {"call": None, "prob": None, "source": "not run"}
 else:
-    cond1 = combine.herb_inhibits_cyp3a4(fp, bundle["model_a"])
+    cond1 = combine.herb_inhibits_cyp3a4(herb_features, bundle["model_a"])
 
 cond2 = combine.drug_is_cyp3a4_substrate(drug_name, bundle["substrate_lookup"])
 
 drug_smiles = bundle["drug_smiles"].get(str(drug_name))
-drug_fp = features.smiles_to_fp(drug_smiles) if drug_smiles else None
-cond3 = combine.drug_blocks_herg(drug_name, drug_fp, bundle["model_b"], bundle["qt_lookup"])
+drug_features = features.smiles_to_fp(drug_smiles) if drug_smiles else None
+cond3 = combine.drug_blocks_herg(
+    drug_name, drug_features, bundle["model_b"], bundle["qt_lookup"]
+)
 
 tier = combine.assign_tier(cond1, cond2, cond3, domain_status)
 
 
-# ----------------------------------------------------------------------- output
+# ---------------------------------------------------------------------- output
 
 st.divider()
 st.subheader("Verdict")
@@ -207,88 +209,87 @@ elif tier == combine.UNKNOWN:
         "domain, so the model has no basis for an answer."
     )
 else:
-    st.success("**Not flagged** - fewer than two conditions hold for this pair.")
+    st.success("**Not flagged** - the chain of three conditions does not hold.")
 
 score = combine.rank_score(cond1.get("prob"), cond3.get("prob"))
 st.caption(
     f"Ranking score {score:.3f}. This orders pairs **inside** a tier only. It is "
-    "the weaker of the two model legs, never their product: Random Forest "
-    "probabilities are not calibrated, so a product would look like a joint risk "
+    "the weaker of the two model legs, never their product: random forest "
+    "probabilities are not calibrated, so a product would read like a joint risk "
     "while meaning nothing."
 )
 
 st.subheader("Which three conditions held")
 
-def render(label, call, detail):
-    icon = {True: "yes", False: "no"}.get(call, "unclear")
-    return {"condition": label, "result": icon, "detail": detail}
+
+def condition_row(label, holds, detail):
+    """One row of the conditions table. ``holds`` may be True, False or None."""
+    return {
+        "condition": label,
+        "result": {True: "yes", False: "no"}.get(holds, "unclear"),
+        "detail": detail,
+    }
+
 
 rows = []
 if cond1["call"] is None:
-    rows.append(render("1. Herb compound inhibits CYP3A4", None,
-                       "Model A not run: outside the applicability domain"))
+    rows.append(condition_row(
+        "1. Herb compound inhibits CYP3A4", None,
+        "Model A not run: outside the applicability domain",
+    ))
 else:
-    rows.append(render(
+    rows.append(condition_row(
         "1. Herb compound inhibits CYP3A4",
         cond1["call"] == combine.YES,
         f"Model A p = {cond1['prob']:.3f} ({cond1['call']})",
     ))
 
-rows.append(render(
+rows.append(condition_row(
     "2. Drug is cleared by CYP3A4",
     cond2["call"] == combine.SUBSTRATE,
-    f"FDA table lookup: {cond2['call']}"
-    + (f", {cond2['strength']} substrate" if cond2.get("strength") else ""),
+    f"substrate table lookup: {cond2['call']}"
+    + (f", {cond2['strength']}" if cond2.get("strength") else ""),
 ))
 
 if cond3.get("source") == combine.SOURCE_QT_LIST:
-    detail3 = f"CredibleMeds QT list: {cond3.get('risk_category')}"
+    cond3_detail = f"{cond3.get('risk_category')}"
 elif cond3.get("prob") is not None:
-    detail3 = f"Model B p = {cond3['prob']:.3f} ({cond3['call']})"
+    cond3_detail = f"Model B p = {cond3['prob']:.3f} ({cond3['call']})"
 else:
-    detail3 = "no SMILES for this drug, so Model B could not run"
-rows.append(render("3. Drug blocks hERG or prolongs QT",
-                   cond3["call"] == combine.YES, detail3))
+    cond3_detail = "no SMILES for this drug, so Model B could not run"
+rows.append(condition_row(
+    "3. Drug blocks hERG", cond3["call"] == combine.YES, cond3_detail
+))
 
 st.table(pd.DataFrame(rows))
 
 if cond3.get("source") == combine.SOURCE_QT_LIST:
     st.caption(
-        "Condition 3 came from the clinical QT list, not from Model B. A listing "
-        "outranks a prediction, so Model B was not consulted for this drug."
+        "Condition 3 came from a measured hERG assay, not from Model B. A "
+        "measurement outranks a prediction, so Model B was not consulted."
     )
 
 st.subheader("Fragments behind the call")
 
 if cond1["call"] is None:
-    st.write(
-        "Model A was not run on this compound, so there is nothing to attribute."
-    )
+    st.write("Model A was not run on this compound, so there is nothing to attribute.")
 else:
     try:
-        top_bits, _values, _shap = explain.explain_model(
-            bundle["model_a"], fp.reshape(1, -1), top_n=6
-        )
-        atom_map = explain.bit_to_atoms(smiles.strip(), top_bits)
-        shown = 0
-        for bit in top_bits:
-            atoms = atom_map.get(int(bit))
-            if not atoms:
-                continue
-            description = explain.describe_fragment(mol, atoms)
-            st.markdown(f"**bit {int(bit)}** - {description['summary']}")
-            st.image(explain.draw_fragment(mol, atoms), width=380)
-            shown += 1
-            if shown >= 3:
-                break
-        if shown == 0:
-            st.write(
-                "None of the most influential bits are present in this molecule, "
-                "so the call rests on the absence of those motifs rather than on "
-                "any fragment that can be highlighted."
+        explanation = explain.explain_molecule(bundle["model_a"], smiles, top_n=3)
+        for fragment in explanation["fragments"]:
+            st.markdown(
+                f"**bit {fragment['bit']}** ({fragment['role']}, "
+                f"phi {fragment['shap']:+.3f}) - {fragment['description']}"
             )
-    except Exception as exc:
-        st.write(f"Fragment attribution unavailable: {type(exc).__name__}: {exc}")
+            st.image(explain.draw_fragment(mol, fragment["atoms"]), width=380)
+        if not explanation["fragments"]:
+            st.write(
+                "No fragment present in this molecule carries a non-zero "
+                "contribution, so the call rests on the absence of motifs rather "
+                "than on anything that can be highlighted."
+            )
+    except Exception as error:
+        st.write(f"Fragment attribution unavailable: {type(error).__name__}: {error}")
 
 st.subheader("Confidence")
 
@@ -299,7 +300,7 @@ if domain_status == applicability.OUTSIDE:
         f"{bundle['domain']['k']} nearest training compounds is {domain_score:.3f}, "
         f"below the floor of {floor:.3f}.\n\n"
         "Model A was trained on synthetic, drug-like compounds. Plant natural "
-        "products often look nothing like them, and out here the model is "
+        "products often differ structurally, and below the floor the model is "
         "extrapolating rather than predicting. The honest answer is Unknown."
     )
 else:
@@ -311,9 +312,10 @@ else:
 st.divider()
 st.caption(
     "**Limitations that decide what this output means.** Chaining two imperfect "
-    "models compounds their error rates. The inhibits / does not inhibit label "
-    "ignores potency, so a weak and a potent inhibitor score alike. Jamu is a "
-    "multi-compound extract: one compound inhibiting CYP3A4 does not make a "
+    "models compounds their error rates. The binary inhibits / does not inhibit "
+    "label ignores potency, so a weak and a potent inhibitor score alike. The "
+    "hERG label is in vitro channel blockade, not clinical torsades risk. Jamu is "
+    "a multi-compound extract: one compound inhibiting CYP3A4 does not make a "
     "product containing that plant dangerous, because dose, actual content, "
     "absorption and the rest of the extract are not modelled here. Every output "
     "is a hypothesis for laboratory testing, never a safety claim."

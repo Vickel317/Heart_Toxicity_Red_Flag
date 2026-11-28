@@ -1,34 +1,42 @@
-# Get the jamu compounds.
-#
-# COCONUT is a free database of natural products: molecules found in living
-# things, with a record of which organism each one came from. We want the ones
-# reported from six Indonesian medicinal plants.
-#
-# Problem 1, the easy one: the download is a ~700 MB spreadsheet. Loading it
-# all at once will exhaust memory on a laptop. So it is read in chunks, and
-# each chunk is filtered and thrown away before the next arrives. That turns an
-# impossible step into a few minutes.
-#
-# Problem 2, the one that actually matters: PLANT NAMES ARE A MESS. COCONUT's
-# organism field is free text contributed by many different databases, so one
-# plant shows up under its official name, its old names, and several spellings.
-# Search for only the exact official name and most rows vanish. And a row that
-# vanishes here looks exactly like "this plant has no known compounds", which
-# is a wrong answer that looks like a real one.
+"""Source of the jamu compounds: the COCONUT 2.0 natural-product bulk export.
+
+COCONUT publishes one CSV row per natural product, including a
+``canonical_smiles`` column and a free-text ``organisms`` column listing the
+species the compound has been reported from. Every jamu structure used in this
+project is read from that column of that file; no structure is drawn, edited or
+typed in anywhere in the pipeline.
+
+Pipeline implemented here:
+
+    coconut_csv-<release>.csv  (~700 MB, 44 columns)
+      -> read in chunks of `chunksize` rows, keeping KEEP_COLUMNS only
+      -> cheap genus prescreen on `organisms` ("curcuma", "zingiber", ...)
+      -> whole-word match against the JAMU_SPECIES synonym lists
+      -> collapse rows sharing a COCONUT identifier, merging species
+      -> fill blank names with the identifier
+    = one row per compound, with its canonical_smiles and source species
+
+The file is read in chunks because it does not fit comfortably in memory on a
+laptop. The synonym lists exist because `organisms` is contributed by many
+upstream databases: searching the accepted binomial alone loses most rows for
+*Curcuma xanthorrhiza* and *Orthosiphon aristatus*, and a lost row is
+indistinguishable from "this plant has no recorded compounds".
+
+``filter_bulk`` returns per-stage row counts so a notebook can show the full
+audit trail from raw file to final compound table.
+"""
 
 import glob
+import json
 import os
 import re
 import zipfile
 
 import pandas as pd
 
-# Places the download might be sitting, as seen from a notebook in notebooks/.
-#
-# The filename has the release date in it (coconut_csv-11-2026.csv) because
-# COCONUT reissues the file every month. So we search by pattern instead of
-# hard coding a name: a hard coded name would break the moment anyone
-# downloaded a newer copy. Zipped or unzipped both work.
+# Searched relative to both the repository root and notebooks/. The release
+# date is part of the filename (coconut_csv-11-2026.csv) and COCONUT reissues
+# the export monthly, so the file is located by pattern, not by fixed name.
 BULK_SEARCH_DIRS = [
     os.path.join("..", "data", "coconut"),
     os.path.join("..", "data", "raw"),
@@ -39,85 +47,25 @@ BULK_SEARCH_DIRS = [
 BULK_PATTERNS = ["coconut_csv*.zip", "coconut_csv*.csv"]
 
 DOWNLOAD_HINT = (
-    "Download the COCONUT CSV bulk file from "
+    "Download the COCONUT CSV bulk export from "
     "https://coconut.naturalproducts.net/download and save it under "
-    "data/raw/ (the zip or the unzipped csv, either is fine)."
+    "data/raw/ (the zip or the unzipped csv, either works)."
 )
 
-
-def find_bulk(search_dirs=None):
-    # Find whichever COCONUT file was downloaded.
-    #
-    # If there is none, this raises an error WITH the download link rather than
-    # returning None. That is deliberate: returning None would let the notebook
-    # carry on and produce an empty table, which reads like "these plants have
-    # no compounds" instead of "you forgot to download the file".
-    search_dirs = search_dirs or BULK_SEARCH_DIRS
-
-    found = []
-    for directory in search_dirs:
-        for pattern in BULK_PATTERNS:
-            found.extend(glob.glob(os.path.join(directory, pattern)))
-
-    if not found:
-        raise FileNotFoundError("No COCONUT bulk file found. " + DOWNLOAD_HINT)
-
-    # Sorting by name puts the newest release last, since the dates are in the
-    # filenames. If both a zip and an unzipped copy exist, prefer the unzipped
-    # one so we are not decompressing on every single chunk.
-    found.sort()
-    plain = [f for f in found if f.lower().endswith(".csv")]
-    return (plain or found)[-1]
-
-
-def _bulk_reader(path, member, chunksize, usecols):
-    # Open the file for chunk-by-chunk reading, handling both a zip and a
-    # plain csv. Returns (something to loop over, something to call when done).
-    read_kwargs = dict(
-        chunksize=chunksize,
-        usecols=usecols,
-        dtype=str,
-        on_bad_lines="warn",
-        low_memory=False,
-    )
-
-    if str(path).lower().endswith(".zip"):
-        archive = zipfile.ZipFile(path)
-        if member is None:
-            names = [n for n in archive.namelist() if n.lower().endswith(".csv")]
-            if len(names) != 1:
-                archive.close()
-                raise ValueError(f"expected one CSV in the zip, found {names}")
-            member = names[0]
-        handle = archive.open(member)
-
-        def close():
-            handle.close()
-            archive.close()
-
-        return pd.read_csv(handle, **read_kwargs), close
-
-    # Plain csv on disk.
-    reader = pd.read_csv(path, **read_kwargs)
-    return reader, lambda: None
-
-# The six plants, each with the name variants that actually turn up in these
-# databases. Every variant points back to one official name so the results can
-# be grouped per plant.
-#
-# Everything listed under one plant is the SAME plant written differently, not
-# a related plant. Phyllanthus amarus is deliberately NOT merged into
-# P. niruri: papers confuse the two constantly, but they are genuinely
-# different species, and merging them would claim more than the data supports.
+# The six Indonesian medicinal plants screened, each with the name variants
+# that occur in COCONUT's organisms field. Every variant is the same species
+# written differently, not a relative: Phyllanthus amarus is deliberately not
+# merged into P. niruri, because they are distinct species even though the
+# literature frequently conflates them.
 JAMU_SPECIES = {
     "Curcuma longa": [
         "curcuma longa",
-        "curcuma domestica",       # accepted synonym
+        "curcuma domestica",            # accepted synonym
         "curcuma domestica valeton",
     ],
     "Curcuma xanthorrhiza": [
         "curcuma xanthorrhiza",
-        "curcuma zanthorrhiza",    # very common alternative spelling
+        "curcuma zanthorrhiza",         # common alternative spelling
         "curcuma xanthorriza",
     ],
     "Zingiber officinale": [
@@ -125,20 +73,20 @@ JAMU_SPECIES = {
     ],
     "Andrographis paniculata": [
         "andrographis paniculata",
-        "justicia paniculata",     # older basionym
+        "justicia paniculata",          # basionym
     ],
     "Phyllanthus niruri": [
         "phyllanthus niruri",
     ],
     "Orthosiphon aristatus": [
         "orthosiphon aristatus",
-        "orthosiphon stamineus",   # accepted synonym, far more common in papers
+        "orthosiphon stamineus",        # accepted synonym, dominant in papers
         "orthosiphon spicatus",
     ],
 }
 
-# Which columns to keep. COCONUT has 44; we need nine. Dropping the rest as
-# early as possible is what keeps each chunk small enough to handle.
+# 9 of COCONUT's 44 columns are retained. canonical_smiles is the structure
+# the models consume; organisms is the field the species filter reads.
 KEEP_COLUMNS = [
     "identifier",
     "canonical_smiles",
@@ -154,140 +102,247 @@ KEEP_COLUMNS = [
 _SPACES = re.compile(r"\s+")
 
 
-def _build_patterns(species_map):
-    # Build one search pattern per name variant.
-    #
-    # The \b parts mean "must be a whole word". Without them, searching for
-    # "curcuma longa" would also match "Curcuma longaeflora", a different
-    # plant. With them we still match "Curcuma longa L." and "Curcuma longa
-    # Roscoe", which is what we want, because databases tack the name of the
-    # botanist who classified the plant onto the end.
+def find_bulk(search_dirs=None):
+    """Return the path of the COCONUT bulk export, zipped or unzipped.
+
+    Raises FileNotFoundError with the download link if none is present, rather
+    than returning None: a None here would let a notebook continue to an empty
+    compound table, which reads like a result instead of a missing file. When
+    several releases are present the newest filename wins, and an unzipped copy
+    is preferred so chunks are not decompressed repeatedly.
+    """
+    search_dirs = search_dirs or BULK_SEARCH_DIRS
+
+    found = []
+    for directory in search_dirs:
+        for pattern in BULK_PATTERNS:
+            found.extend(glob.glob(os.path.join(directory, pattern)))
+
+    if not found:
+        raise FileNotFoundError("No COCONUT bulk file found. " + DOWNLOAD_HINT)
+
+    found.sort()
+    unzipped = [path for path in found if path.lower().endswith(".csv")]
+    return (unzipped or found)[-1]
+
+
+def open_bulk(path, chunksize, usecols, member=None):
+    """Open the bulk export for chunked reading.
+
+    Returns ``(iterator of DataFrames, close callable)`` and handles both a
+    plain CSV and a zip holding exactly one CSV.
+    """
+    read_kwargs = dict(
+        chunksize=chunksize,
+        usecols=usecols,
+        dtype=str,
+        on_bad_lines="warn",
+        low_memory=False,
+    )
+
+    if not str(path).lower().endswith(".zip"):
+        return pd.read_csv(path, **read_kwargs), lambda: None
+
+    archive = zipfile.ZipFile(path)
+    if member is None:
+        names = [n for n in archive.namelist() if n.lower().endswith(".csv")]
+        if len(names) != 1:
+            archive.close()
+            raise ValueError(f"expected one CSV inside the zip, found {names}")
+        member = names[0]
+    handle = archive.open(member)
+
+    def close():
+        handle.close()
+        archive.close()
+
+    return pd.read_csv(handle, **read_kwargs), close
+
+
+def read_source_sample(path, n_rows=3, columns=None):
+    """Read the first ``n_rows`` of the bulk export, for provenance display.
+
+    Cheap: nothing beyond the requested rows is parsed. Pass ``columns=None``
+    to see every column COCONUT publishes.
+    """
+    usecols = (lambda c: c in columns) if columns else None
+    return pd.read_csv(path, nrows=n_rows, usecols=usecols, dtype=str, low_memory=False)
+
+
+def species_patterns(species_map=None):
+    """Compile one whole-word regex per species name variant.
+
+    Returns ``[(accepted name, variant, compiled pattern), ...]``. The ``\\b``
+    anchors stop "curcuma longa" from matching *Curcuma longaeflora* while
+    still matching "Curcuma longa L." and "Curcuma longa Roscoe", since
+    COCONUT appends author citations to binomials.
+    """
     patterns = []
-    for canonical, variants in species_map.items():
+    for accepted, variants in (species_map or JAMU_SPECIES).items():
         for variant in variants:
-            pattern = re.compile(r"\b" + re.escape(variant) + r"\b")
-            patterns.append((canonical, variant, pattern))
+            patterns.append(
+                (accepted, variant, re.compile(r"\b" + re.escape(variant) + r"\b"))
+            )
     return patterns
 
 
-def _normalise_organism(text):
-    return _SPACES.sub(" ", str(text).lower()).strip()
-
-
 def match_species(organisms_field, patterns):
-    # Does this row's organism text mention any of our six plants?
-    # Returns the official names of the ones it matched, empty list if none.
+    """Accepted species names mentioned in one ``organisms`` value.
+
+    Returns a sorted list, empty when the field mentions none of them.
+    """
     if organisms_field is None or pd.isna(organisms_field):
         return []
-    text = _normalise_organism(organisms_field)
+    text = _SPACES.sub(" ", str(organisms_field).lower()).strip()
     if not text:
         return []
-    hits = set()
-    for canonical, _variant, pattern in patterns:
-        if pattern.search(text):
-            hits.add(canonical)
-    return sorted(hits)
+    return sorted({
+        accepted for accepted, _variant, pattern in patterns if pattern.search(text)
+    })
 
 
-def filter_bulk(
-    zip_path,
-    member=None,
-    species_map=None,
-    chunksize=50000,
-    progress_every=20,
-):
-    # Read the whole COCONUT file in chunks, keeping only rows that mention
-    # one of our plants. Returns (the kept rows, some counts).
-    species_map = species_map or JAMU_SPECIES
-    patterns = _build_patterns(species_map)
+def collapse_duplicates(df):
+    """One row per COCONUT identifier, with ``matched_species`` merged.
 
-    # zip_path may be a zip or an already unzipped csv; _bulk_reader handles both.
-    reader, close = _bulk_reader(
-        zip_path, member, chunksize, lambda c: c in KEEP_COLUMNS
-    )
-
-    kept_chunks = []
-    rows_seen = 0
-    chunk_index = 0
-
-    try:
-        for chunk in reader:
-            chunk_index += 1
-            rows_seen += len(chunk)
-
-            # Quick cheap check before the careful slow one. Almost none of
-            # COCONUT has anything to do with these six plants, so first do a
-            # rough test on just the genus ("curcuma", "zingiber"), which
-            # throws away most of the chunk. Only the survivors get the
-            # careful whole-word matching, which is much slower.
-            genera = [v.split(" ")[0] for _c, v, _p in patterns]
-            genus_re = "|".join(sorted(set(re.escape(g) for g in genera)))
-            maybe = chunk["organisms"].fillna("").str.contains(
-                genus_re, case=False, regex=True
-            )
-            candidate = chunk[maybe]
-
-            if len(candidate):
-                matched = candidate["organisms"].apply(
-                    lambda f: match_species(f, patterns)
-                )
-                hit = candidate[matched.str.len() > 0].copy()
-                if len(hit):
-                    hit["matched_species"] = matched[matched.str.len() > 0].apply(
-                        lambda s: "|".join(s)
-                    )
-                    kept_chunks.append(hit)
-
-            if progress_every and chunk_index % progress_every == 0:
-                found = sum(len(c) for c in kept_chunks)
-                print(f"  {rows_seen:,} rows scanned, {found:,} kept")
-    finally:
-        close()
-
-    if kept_chunks:
-        out = pd.concat(kept_chunks, ignore_index=True)
-    else:
-        out = pd.DataFrame(columns=KEEP_COLUMNS + ["matched_species"])
-
-    # The same compound can be reported from several of these plants. That is
-    # a real fact, not a duplicate row to delete. So rows are merged on the
-    # compound's ID and the plant names joined together: each compound gets
-    # scored once, but we still know every plant it came from.
-    stats = {"rows_scanned": rows_seen, "rows_matched": len(out)}
-    if len(out):
-        out = _collapse_duplicates(out)
-        out = fill_missing_names(out)
-    stats["unique_compounds"] = len(out)
-    return out, stats
-
-
-def fill_missing_names(df):
-    # About a third of these compounds have no common name, only an ID code.
-    # Left empty they print as "nan" in the results, which looks like a bug.
-    # Using the ID code instead makes it clear the compound is real and simply
-    # has never been given a name.
-    df = df.copy()
-    missing = df["name"].isna() | (df["name"].astype(str).str.strip() == "")
-    df.loc[missing, "name"] = df.loc[missing, "identifier"].astype(str)
-    return df
-
-
-def _collapse_duplicates(df):
+    A compound reported from several of the six plants is a single structure
+    that must be scored once, so the duplicate rows are merged and their
+    species lists unioned rather than one being discarded.
+    """
     def merge_species(series):
         species = set()
         for value in series:
             species.update(str(value).split("|"))
         return "|".join(sorted(s for s in species if s))
 
-    aggregations = {c: "first" for c in df.columns if c != "identifier"}
+    aggregations = {column: "first" for column in df.columns if column != "identifier"}
     aggregations["matched_species"] = merge_species
-    collapsed = df.groupby("identifier", as_index=False).agg(aggregations)
-    return collapsed.reset_index(drop=True)
+    return df.groupby("identifier", as_index=False).agg(aggregations).reset_index(drop=True)
+
+
+def fill_missing_names(df):
+    """Replace blank ``name`` values with the COCONUT identifier.
+
+    About a third of these compounds have no trivial name. Left blank they
+    print as "nan", which reads as a defect; the identifier makes clear the
+    structure is real and simply unnamed.
+    """
+    df = df.copy()
+    missing = df["name"].isna() | (df["name"].astype(str).str.strip() == "")
+    df.loc[missing, "name"] = df.loc[missing, "identifier"].astype(str)
+    return df
+
+
+def filter_bulk(bulk_path, species_map=None, chunksize=50000, progress_every=20):
+    """Filter the bulk export down to compounds of the six jamu species.
+
+    Returns ``(compounds DataFrame, stages dict)``. ``stages`` records the row
+    count surviving each step — scanned, genus prescreen, species match, unique
+    identifiers — so the notebooks can print the full provenance trail.
+
+    The prescreen is a substring test on genus alone, which rejects almost the
+    whole file cheaply; only its survivors get the slower whole-word matching.
+    """
+    patterns = species_patterns(species_map)
+    genera = sorted({variant.split(" ")[0] for _a, variant, _p in patterns})
+    genus_regex = "|".join(re.escape(genus) for genus in genera)
+
+    reader, close = open_bulk(bulk_path, chunksize, lambda c: c in KEEP_COLUMNS)
+
+    kept_chunks = []
+    rows_scanned = 0
+    rows_genus = 0
+    chunk_index = 0
+
+    try:
+        for chunk in reader:
+            chunk_index += 1
+            rows_scanned += len(chunk)
+
+            prescreen = chunk["organisms"].fillna("").str.contains(
+                genus_regex, case=False, regex=True
+            )
+            candidates = chunk[prescreen]
+            rows_genus += len(candidates)
+            if not len(candidates):
+                continue
+
+            matched = candidates["organisms"].apply(
+                lambda field: match_species(field, patterns)
+            )
+            hits = candidates[matched.str.len() > 0].copy()
+            if len(hits):
+                hits["matched_species"] = (
+                    matched[matched.str.len() > 0].apply("|".join)
+                )
+                kept_chunks.append(hits)
+
+            if progress_every and chunk_index % progress_every == 0:
+                kept = sum(len(c) for c in kept_chunks)
+                print(f"  {rows_scanned:,} rows scanned, {kept:,} matched")
+    finally:
+        close()
+
+    if kept_chunks:
+        compounds = pd.concat(kept_chunks, ignore_index=True)
+    else:
+        compounds = pd.DataFrame(columns=KEEP_COLUMNS + ["matched_species"])
+
+    stages = {
+        "source_file": os.path.basename(str(bulk_path)),
+        "rows_scanned": rows_scanned,
+        "rows_matching_genus": rows_genus,
+        "rows_matching_species": len(compounds),
+    }
+
+    if len(compounds):
+        compounds = fill_missing_names(collapse_duplicates(compounds))
+    stages["unique_compounds"] = len(compounds)
+    stages["compounds_with_smiles"] = int(
+        compounds["canonical_smiles"].notna().sum()
+    ) if len(compounds) else 0
+    return compounds, stages
+
+
+def load_jamu_compounds(processed_dir, species_map=None, chunksize=50000):
+    """Load the jamu compound table, scanning the bulk export only if needed.
+
+    Writes ``herb_compounds.csv`` and ``herb_compounds_stages.json`` on the
+    first run and reads both afterwards, so notebooks 04 and 06 work from the
+    identical compound set and both can show the provenance counts. Delete the
+    CSV after editing ``JAMU_SPECIES`` or the stale list will be reused.
+
+    Returns ``(compounds DataFrame, stages dict)``.
+    """
+    compounds_path = os.path.join(processed_dir, "herb_compounds.csv")
+    stages_path = os.path.join(processed_dir, "herb_compounds_stages.json")
+
+    if os.path.exists(compounds_path):
+        compounds = pd.read_csv(compounds_path)
+        if os.path.exists(stages_path):
+            with open(stages_path, encoding="utf-8") as handle:
+                stages = json.load(handle)
+        else:
+            stages = {"source_file": "unrecorded (cached table)",
+                      "unique_compounds": len(compounds)}
+        stages["loaded_from_cache"] = True
+        return compounds, stages
+
+    bulk_path = find_bulk()
+    print(f"scanning {os.path.basename(bulk_path)}, this takes a few minutes")
+    compounds, stages = filter_bulk(bulk_path, species_map, chunksize)
+    compounds.to_csv(compounds_path, index=False)
+    with open(stages_path, "w", encoding="utf-8") as handle:
+        json.dump(stages, handle, indent=2)
+    stages["loaded_from_cache"] = False
+    return compounds, stages
 
 
 def species_counts(df):
-    # Count compounds per plant. A compound found in two plants is counted
-    # under both, so these numbers add up to more than the number of rows.
+    """Compounds per plant.
+
+    A compound reported from two of the six plants counts under both, so the
+    total exceeds the number of rows.
+    """
     counts = {}
     for value in df["matched_species"]:
         for species in str(value).split("|"):
@@ -296,47 +351,19 @@ def species_counts(df):
     return pd.Series(counts).sort_values(ascending=False)
 
 
-if __name__ == "__main__":
-    import argparse
-    import os
-
-    parser = argparse.ArgumentParser(description="Filter COCONUT to jamu species")
-    parser.add_argument("zip_path", help="path to the COCONUT bulk csv zip")
-    parser.add_argument("out_csv", help="where to write the filtered compounds")
-    parser.add_argument("--chunksize", type=int, default=50000)
-    args = parser.parse_args()
-
-    print(f"scanning {args.zip_path}")
-    compounds, stats = filter_bulk(args.zip_path, chunksize=args.chunksize)
-    print(f"\nrows scanned:     {stats['rows_scanned']:,}")
-    print(f"rows matched:     {stats['rows_matched']:,}")
-    print(f"unique compounds: {stats['unique_compounds']:,}")
-
-    if len(compounds):
-        print("\nper species:")
-        print(species_counts(compounds).to_string())
-
-    os.makedirs(os.path.dirname(os.path.abspath(args.out_csv)), exist_ok=True)
-    compounds.to_csv(args.out_csv, index=False)
-    print(f"\nwrote {args.out_csv}")
-
-
 def lookup_by_name(bulk_path, wanted_names, chunksize=50000):
-    # Look up specific compounds by name.
-    #
-    # This exists so that reference compounds come from the database like
-    # everything else does. Typing a structure in by hand gives something with
-    # no ID and no source, which cannot be cited and cannot be checked by
-    # anyone else.
-    #
-    # The match is exact on the lowercased name, not "contains". Searching for
-    # "piperine" as a substring would also drag in piperidine alkaloids, which
-    # are completely different compounds.
-    wanted = {str(n).strip().lower() for n in wanted_names}
+    """Fetch specific COCONUT entries by exact (case-insensitive) name.
 
-    reader, close = _bulk_reader(
-        bulk_path, None, chunksize, lambda c: c in KEEP_COLUMNS
-    )
+    Used for the literature reference compounds in notebook 04, so a control
+    arrives with a COCONUT identifier and structure like every other row rather
+    than being hand-entered. The match is exact, not substring: "piperine" as a
+    substring would also return unrelated piperidine alkaloids. Where one name
+    has several entries (stereochemistry, duplicate source records) the first
+    is kept.
+    """
+    wanted = {str(name).strip().lower() for name in wanted_names}
+
+    reader, close = open_bulk(bulk_path, chunksize, lambda c: c in KEEP_COLUMNS)
 
     hits = []
     try:
@@ -353,9 +380,31 @@ def lookup_by_name(bulk_path, wanted_names, chunksize=50000):
     if not hits:
         return pd.DataFrame(columns=KEEP_COLUMNS)
 
-    out = pd.concat(hits, ignore_index=True)
-    # One name can appear on several COCONUT entries (different stereochemistry
-    # or source records). Keep the first per name and say how many were merged.
-    out["_name_lower"] = out["name"].str.strip().str.lower()
-    out = out.drop_duplicates("_name_lower").drop(columns="_name_lower")
-    return out.reset_index(drop=True)
+    matches = pd.concat(hits, ignore_index=True)
+    lowered = matches["name"].str.strip().str.lower()
+    return matches[~lowered.duplicated()].reset_index(drop=True)
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Filter the COCONUT bulk export to the six jamu species"
+    )
+    parser.add_argument("bulk_path", help="path to the COCONUT bulk csv or zip")
+    parser.add_argument("out_csv", help="where to write the filtered compounds")
+    parser.add_argument("--chunksize", type=int, default=50000)
+    args = parser.parse_args()
+
+    print(f"scanning {args.bulk_path}")
+    jamu_compounds, stage_counts = filter_bulk(args.bulk_path, chunksize=args.chunksize)
+    for stage, value in stage_counts.items():
+        print(f"  {stage:24s} {value}")
+
+    if len(jamu_compounds):
+        print("\nper species:")
+        print(species_counts(jamu_compounds).to_string())
+
+    os.makedirs(os.path.dirname(os.path.abspath(args.out_csv)), exist_ok=True)
+    jamu_compounds.to_csv(args.out_csv, index=False)
+    print(f"\nwrote {args.out_csv}")
