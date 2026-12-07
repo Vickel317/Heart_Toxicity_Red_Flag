@@ -385,6 +385,107 @@ def lookup_by_name(bulk_path, wanted_names, chunksize=50000):
     return matches[~lowered.duplicated()].reset_index(drop=True)
 
 
+def smiles_to_inchikey(smiles):
+    """Convert a SMILES string to a standard InChIKey via RDKit.
+
+    RDKit is imported lazily so the rest of coconut.py still runs on machines
+    where RDKit is unavailable.
+    """
+    from rdkit import Chem
+    from rdkit.Chem.inchi import MolToInchiKey
+
+    mol = Chem.MolFromSmiles(str(smiles))
+    if mol is None:
+        return None
+    return MolToInchiKey(mol)
+
+
+def lookup_by_inchikey(bulk_path, wanted_keys, connectivity_only=True, chunksize=50000):
+    """Fetch specific COCONUT entries by structure (standard InChIKey).
+
+    COCONUT leaves the ``name`` column blank on many well-known natural
+    products (including piperine, bergamottin and curcumin), so exact-name
+    lookup drops compounds that are present in the database. Matching on the
+    14-character InChIKey connectivity block finds the molecular skeleton
+    regardless of naming or stereochemical notation while still returning
+    COCONUT's own identifier, canonical_smiles and standard_inchi_key.
+
+    ``wanted_keys`` may be a dict ``{label: inchikey_or_14char_block}`` or any
+    iterable of InChIKey strings. When multiple COCONUT rows share a
+    connectivity block, an exact full-key match is preferred, then a named
+    entry, then the first identifier in sorted order.
+    """
+    if isinstance(wanted_keys, dict):
+        items = [(str(label), str(k).strip().upper())
+                 for label, k in wanted_keys.items() if k]
+    else:
+        items = [(str(k).strip().upper(), str(k).strip().upper())
+                 for k in wanted_keys if k]
+
+    out_cols = ["query_label", "standard_inchi_key"] + KEEP_COLUMNS
+    if not items:
+        return pd.DataFrame(columns=out_cols)
+
+    def _key_part(ik):
+        return ik.split("-")[0][:14] if connectivity_only else ik
+
+    target_map = {}
+    for label, full_key in items:
+        token = _key_part(full_key)
+        target_map.setdefault(token, []).append((label, full_key))
+    wanted_tokens = set(target_map.keys())
+
+    cols_needed = set(KEEP_COLUMNS) | {"standard_inchi_key"}
+    reader, close = open_bulk(bulk_path, chunksize, lambda c: c in cols_needed)
+
+    hits = []
+    try:
+        for chunk in reader:
+            if "standard_inchi_key" not in chunk.columns:
+                break
+            ik_col = chunk["standard_inchi_key"].fillna("").str.strip().str.upper()
+            tokens = ik_col.str.slice(0, 14) if connectivity_only else ik_col
+            mask = tokens.isin(wanted_tokens)
+            if mask.any():
+                found = chunk.loc[mask].copy()
+                found["_token"] = tokens.loc[mask]
+                found["_ik_upper"] = ik_col.loc[mask]
+                hits.append(found)
+    finally:
+        close()
+
+    if not hits:
+        return pd.DataFrame(columns=out_cols)
+
+    all_hits = pd.concat(hits, ignore_index=True)
+
+    selected = []
+    for label, full_key in items:
+        token = _key_part(full_key)
+        sub = all_hits[all_hits["_token"] == token].copy()
+        if not len(sub):
+            continue
+        sub["_exact"] = (sub["_ik_upper"] == full_key).astype(int)
+        sub["_named"] = (
+            sub["name"].notna() & (sub["name"].astype(str).str.strip() != "")
+        ).astype(int)
+        sub = sub.sort_values(
+            ["_exact", "_named", "identifier"], ascending=[False, False, True]
+        )
+        best = sub.iloc[0].drop(
+            labels=["_token", "_ik_upper", "_exact", "_named"]
+        ).to_dict()
+        best["query_label"] = label
+        selected.append(best)
+
+    if not selected:
+        return pd.DataFrame(columns=out_cols)
+
+    out = fill_missing_names(pd.DataFrame(selected))
+    ordered = [c for c in out_cols if c in out.columns]
+    return out[ordered].reset_index(drop=True)
+
+
 if __name__ == "__main__":
     import argparse
 

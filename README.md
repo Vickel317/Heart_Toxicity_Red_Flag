@@ -112,14 +112,16 @@ weak yes, so it never counts as a hold.
 
 ## Results
 
-Every notebook runs end to end with no errors. `python -m pytest -q` runs 38
-tests; all pass.
+Every notebook runs end to end with no errors. `python -m pytest -q` runs 42
+tests; all pass. The full M12 write-up is in [REPORT.md](REPORT.md).
 
-| Measure | Value | Target |
+| Measure | Value | Target / Reference |
 | --- | --- | --- |
 | Model A, random split ROC-AUC | 0.913 | - |
-| Model A, **scaffold split** ROC-AUC | **0.802** | 0.80 |
-| Model B, scaffold-grouped CV ROC-AUC | **0.869 +/- 0.033** | 0.85 |
+| Model A, **scaffold split** ROC-AUC | **0.802** | >= 0.80 (met) |
+| Model A, **scaffold split** AUPRC (TDC metric) | **0.793** | TDC Morgan+MLP 0.827 / MapLight+GNN 0.916 |
+| Model B, scaffold-grouped CV ROC-AUC | **0.869 +/- 0.033** | >= 0.85 (met); TDC MapLight 0.871 |
+| Model B, external unseen `hERG_Karim` (12,626 cpds) | ROC-AUC **0.699**, BACC **0.641** (p >= 0.70) | Pred-hERG 5.0: ROC-AUC 0.810, BACC 0.860 |
 | Held-out drugs outside Model A's domain | 4.7% | - |
 | Jamu compounds outside Model A's domain | 45.8% | reported, not hidden |
 | SHAP additivity error (Model A, log-odds) | 3.6e-13 | - |
@@ -164,23 +166,37 @@ the largest positive SHAP contribution falls on the fused aromatic/5-ring
 oxygenated system rather than on the periphery. *Zingiber officinale*
 contributes 84 of the 117 High-tier compounds.
 
-### What did not validate
+### Validation, controls, and what did not transfer cleanly
 
-**The positive controls did not validate the screen.** Of five literature
-CYP3A4 reference compounds, only two are in COCONUT under the searched name:
-quercetin scores 0.106, a miss against its documented in vitro inhibition, and
-andrographolide falls outside the applicability domain and is correctly
-reported as Unknown. Piperine, bergamottin and curcumin are absent under those
-names, so they were never scored. The screen therefore has no working positive
-control, and the ranked hits should be read as untested hypotheses.
+**Structure-based controls partially validate the screen and expose a polar-polyphenol blind spot.**
+Matching COCONUT by 14-character InChIKey connectivity (`coconut.lookup_by_inchikey`,
+notebook 04) recovers all 16 literature controls — including piperine,
+bergamottin and curcumin, whose COCONUT `name` column is blank. Separating
+training-set overlap (`piperine` 0.962, `ketoconazole` 0.988) from truly
+unseen or held-out in-domain compounds shows that Model A confidently flags
+lipophilic inhibitors (`berberine` 0.864, `6',7'-dihydroxybergamottin` 0.760,
+`silybin` 0.734 above 0.70; `naringenin` 0.620, `curcumin` 0.593, `bergamottin`
+0.520 above 0.50), cleanly rejects unseen negative controls (`caffeine` 0.004,
+`salicylic acid` 0.002), and gates alien scaffolds (`andrographolide`,
+`hyperforin`) as Unknown. However, it misses small polar polyphenols
+(`quercetin` 0.106, `resveratrol` 0.159), consistent with `MolLogP` (r = +0.85)
+and `NumHDonors` (r = -0.66) driving Model A. All ranked hits remain untested
+hypotheses.
 
 **The transfer from drug chemistry to plant chemistry is partial.** Of the 25
 fragments Model A relies on most, 12 are enriched both among drug inhibitors
 and among flagged jamu compounds, 9 barely occur in these plants at all, and 4
 point the other way (`shared_fragments.csv`, notebook 04 Part 4).
 
-**No external validation was performed.** Comparing against an independent set
-of herb-CYP3A4 predictions (for example HerbCYP) was planned and not done.
+**External benchmarking (M11, notebooks 03 and 06).** On 12,626 unseen
+`hERG_Karim` compounds (819 structural overlaps removed by InChIKey), Model B
+drops from 0.869 scaffold CV to 0.699 ROC-AUC (BACC 0.641 at our High-tier
+cutoff `p >= 0.70` vs 0.561 at `p >= 0.50`, compared with Pred-hERG 5.0's
+0.810 ROC-AUC / 0.860 BACC trained on 14,364 compounds) — justifying why
+measured hERG labels come first and Model B is a `p >= 0.70` fallback. For
+Model A, `github.com/Gumgo91/HerbCYP` is unavailable (404); Stage 9 of
+notebook 06 benchmarks Model A against the TDC `CYP3A4_Veith` AUPRC leaderboard
+and wires `benchmark.compare_external_predictions` for any external CYP3A4 CSV.
 
 ## Data
 
@@ -210,12 +226,14 @@ list rather than a clinical risk list.
 | `src/features.py` | SMILES to 2048 Morgan counts + 10 descriptors, and the binary fingerprint the domain gate needs |
 | `src/models.py` | the two trainers and the scaffold split helpers |
 | `src/applicability.py` | Tanimoto k-NN density domain gate |
-| `src/coconut.py` | the COCONUT bulk filter, species synonyms, and the per-stage row counts |
+| `src/coconut.py` | the COCONUT bulk filter, species synonyms, InChIKey structure lookup, and per-stage row counts |
 | `src/names.py` | drug name normalisation for joining the drug tables |
 | `src/combine.py` | the three conditions, the tier rule, and the whole-grid screen |
 | `src/stats.py` | Fisher's exact test and Benjamini-Hochberg |
 | `src/explain.py` | SHAP, bit-to-substructure mapping, per-atom attribution |
+| `src/benchmark.py` | M11 external benchmarking (overlap deduplication, TDC/Pred-hERG metrics, InChIKey comparator) |
 | `app/streamlit_app.py` | single-pair demo, calling the same functions as the notebooks |
+| `REPORT.md` | M12 final project report |
 
 `combine.run_screen` is the entry point for the screen. It evaluates the herb
 side once per compound and the drug side once per drug, then tiers every pair:

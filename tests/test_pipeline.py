@@ -19,6 +19,8 @@ import pandas as pd
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 import applicability
+import benchmark
+import coconut
 import combine
 import names
 import stats
@@ -619,6 +621,136 @@ def test_tier_grid_matches_pairwise_evaluation():
             label = expected if expected is not None else combine.NOT_FLAGGED_LABEL
             assert combine.TIER_LABEL_BY_CODE[int(grid[i, j])] == label, (i, j)
     print("  tier_grid agrees with pair-by-pair assign_tier on every cell OK")
+
+
+# ----------------------------------------- structure lookup & benchmarking M11
+
+def test_coconut_lookup_by_inchikey_connectivity_and_preference():
+    import tempfile
+
+    rows = pd.DataFrame([
+        {
+            "identifier": "CNP0000001.1",
+            "canonical_smiles": "CCO",
+            "standard_inchi_key": "MXXWOMGUGJBKIW-AAAAAAAAAA-N",
+            "name": "",
+            "molecular_weight": "285.3",
+            "alogp": "3.0",
+            "np_classifier_pathway": "Alkaloids",
+            "np_classifier_superclass": "",
+            "np_classifier_class": "",
+            "organisms": "Piper nigrum",
+        },
+        {
+            "identifier": "CNP0000001.2",
+            "canonical_smiles": "CCO",
+            "standard_inchi_key": "MXXWOMGUGJBKIW-YPCIICBESA-N",
+            "name": "piperine",
+            "molecular_weight": "285.3",
+            "alogp": "3.0",
+            "np_classifier_pathway": "Alkaloids",
+            "np_classifier_superclass": "",
+            "np_classifier_class": "",
+            "organisms": "Piper nigrum",
+        },
+        {
+            "identifier": "CNP0000002.0",
+            "canonical_smiles": "CCC",
+            "standard_inchi_key": "VFLDPWHFBUODDF-FCXRPNKRSA-N",
+            "name": "",
+            "molecular_weight": "368.4",
+            "alogp": "3.3",
+            "np_classifier_pathway": "Shikimates",
+            "np_classifier_superclass": "",
+            "np_classifier_class": "",
+            "organisms": "Curcuma longa",
+        },
+    ])
+    with tempfile.TemporaryDirectory() as d:
+        csv_path = os.path.join(d, "mini_coconut.csv")
+        rows.to_csv(csv_path, index=False)
+
+        found = coconut.lookup_by_inchikey(
+            csv_path,
+            {
+                "piperine": "MXXWOMGUGJBKIW-YPCIICBESA-N",
+                "curcumin": "VFLDPWHFBUODDF-UHFFFAOYSA-N",
+                "missing_one": "ZZZZZZZZZZZZZZ-UHFFFAOYSA-N",
+            },
+            connectivity_only=True,
+            chunksize=2,
+        )
+        assert list(found["query_label"]) == ["piperine", "curcumin"]
+        assert found.loc[0, "identifier"] == "CNP0000001.2"
+        assert found.loc[1, "name"] == "CNP0000002.0"
+
+        strict = coconut.lookup_by_inchikey(
+            csv_path,
+            {"curcumin": "VFLDPWHFBUODDF-UHFFFAOYSA-N"},
+            connectivity_only=False,
+        )
+        assert len(strict) == 0
+    print("  coconut.lookup_by_inchikey connectivity and preference OK")
+
+
+def test_benchmark_overlap_removal():
+    ext = pd.DataFrame({
+        "name": ["drug_a", "drug_b", "drug_c"],
+        "connectivity": [
+            "AAAAAAAAAAAAAA-UHFFFAOYSA-N",
+            "BBBBBBBBBBBBBB-YYYYYYYYYY-N",
+            "CCCCCCCCCCCCCC-UHFFFAOYSA-N",
+        ],
+    })
+    deduped, n_removed = benchmark.remove_training_overlap(
+        ext, ["AAAAAAAAAAAAAA", "BBBBBBBBBBBBBB-ZZZZZZZZZZ-N"]
+    )
+    assert n_removed == 2
+    assert list(deduped["name"]) == ["drug_c"]
+    print("  benchmark.remove_training_overlap strips matching skeletons OK")
+
+
+def test_benchmark_classification_metrics():
+    y_true = np.array([1, 1, 1, 1, 0, 0, 0, 0])
+    y_prob = np.array([0.9, 0.8, 0.7, 0.4, 0.6, 0.2, 0.1, 0.05])
+    m = benchmark.classification_metrics(y_true, y_prob, threshold=0.5)
+    assert m["n"] == 8
+    assert m["tp"] == 3 and m["fn"] == 1 and m["fp"] == 1 and m["tn"] == 3
+    assert abs(m["sensitivity"] - 0.75) < 1e-9
+    assert abs(m["specificity"] - 0.75) < 1e-9
+    assert abs(m["balanced_accuracy"] - 0.75) < 1e-9
+    assert abs(m["mcc"] - 0.5) < 1e-9
+    assert 0.8 < m["roc_auc"] <= 1.0
+    assert 0.8 < m["auprc"] <= 1.0
+    print("  benchmark.classification_metrics exact values OK")
+
+
+def test_benchmark_compare_external_predictions():
+    ours = pd.DataFrame({
+        "name": ["c1", "c2", "c3", "only_ours"],
+        "standard_inchi_key": [
+            "AAAAAAAAAAAAAA-UHFFFAOYSA-N",
+            "BBBBBBBBBBBBBB-UHFFFAOYSA-N",
+            "CCCCCCCCCCCCCC-UHFFFAOYSA-N",
+            "DDDDDDDDDDDDDD-UHFFFAOYSA-N",
+        ],
+        "p_inhibits": [0.92, 0.15, 0.85, 0.90],
+    })
+    theirs = pd.DataFrame({
+        "standard_inchi_key": [
+            "AAAAAAAAAAAAAA-XXXXXXXXXX-N",
+            "BBBBBBBBBBBBBB-YYYYYYYYYY-N",
+            "CCCCCCCCCCCCCC-ZZZZZZZZZZ-N",
+        ],
+        "ext_prob": [0.80, 0.20, 0.10],
+    })
+    comp = benchmark.compare_external_predictions(ours, theirs, threshold=0.5)
+    assert comp["n_overlap"] == 3
+    assert abs(comp["agreement_rate"] - 2 / 3) < 1e-9
+    assert comp["confusion_matrix"].shape == (2, 2)
+    assert len(comp["disagreements"]) == 1
+    assert comp["disagreements"].loc[0, "name"] == "c3"
+    print("  benchmark.compare_external_predictions matches connectivity and flags disagreements OK")
 
 
 def _run_all():
